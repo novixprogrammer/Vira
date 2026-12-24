@@ -40,6 +40,7 @@ export function ChannelWizardModal({ onClose, onSaveChannel }: ChannelWizardModa
   const [sources, setSources] = useState<string[]>(['tiktok.com', 'youtube.com', 'reddit.com']);
   const [customSourceInput, setCustomSourceInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [retryStatus, setRetryStatus] = useState<string | null>(null);
   const [error, setError] = useState('');
 
   // Step 2 results & editable packaging
@@ -72,6 +73,7 @@ export function ChannelWizardModal({ onClose, onSaveChannel }: ChannelWizardModa
     setSources(mergedSources);
     setCustomSourceInput('');
     setError('');
+    setRetryStatus(null);
     setLoading(true);
 
     try {
@@ -79,6 +81,7 @@ export function ChannelWizardModal({ onClose, onSaveChannel }: ChannelWizardModa
         niche: trimmedNiche,
         language,
         sources: mergedSources,
+        onStatus: setRetryStatus,
       });
       setScoutResult(result);
       setSelectedNameIdx(0);
@@ -95,6 +98,7 @@ export function ChannelWizardModal({ onClose, onSaveChannel }: ChannelWizardModa
       setError(err instanceof Error ? err.message : 'Не удалось провести разведку.');
     } finally {
       setLoading(false);
+      setRetryStatus(null);
     }
   };
 
@@ -543,7 +547,7 @@ export function ChannelWizardModal({ onClose, onSaveChannel }: ChannelWizardModa
               {loading ? (
                 <>
                   <Loader2 className="w-5 h-5 animate-spin" />
-                  <span>Разведка по выбранным сайтам…</span>
+                  <span>{retryStatus || 'Разведка по выбранным сайтам…'}</span>
                 </>
               ) : (
                 <>

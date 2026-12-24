@@ -16,6 +16,57 @@ const VALID_DURATIONS = new Set<DurationOption>(['6-8', '10-15', '15-30', '30-60
 const VIRA_IDENTITY_RULE =
   'Ты — Vira, встроенный ИИ-стратег и продюсер студии Vira. Никогда не называй себя Gemini, ChatGPT, GPT, Llama, Claude, DeepSeek, Qwen, OpenRouter, Groq или любой другой сторонней моделью или сервисом. Всегда представляйся и отвечай строго от имени Vira.';
 
+export type AIStatusCallback = (status: string | null) => void;
+
+const RETRY_DELAY_MS = 2000;
+const MAX_AUTO_RETRIES = 3;
+const RETRY_STATUS_TEXT = 'Сервер занят, повторяем запрос…';
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isAbortedError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === 'AbortError') return true;
+  if (err instanceof Error && err.name === 'AbortError') return true;
+  return false;
+}
+
+function isTransientServerError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return /503|Service Unavailable|High Demand|UNAVAILABLE|overloaded|500|502|504|ETIMEDOUT|ECONNRESET|Failed to fetch|NetworkError|fetch failed|429|RESOURCE_EXHAUSTED/i.test(
+    raw
+  );
+}
+
+function isModelUnavailableError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return /404|not_found|no longer available|not found|unsupported model/i.test(raw);
+}
+
+function buildGeminiModelChain(requestedModel: string): string[] {
+  const candidates = [
+    requestedModel || 'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-3.5-flash-lite',
+  ];
+  return candidates.filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+}
+
 let currentConfig: AIConfig = {
   provider: 'gemini',
   apiKey: '',
@@ -77,6 +128,11 @@ function formatError(err: unknown): Error {
   if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('RATE LIMIT') || upper.includes('429')) {
     return new Error(
       'Превышен минутный лимит запросов ключа. Подождите 30–60 секунд и повторите.'
+    );
+  }
+  if (upper.includes('503') || upper.includes('HIGH DEMAND') || upper.includes('UNAVAILABLE') || upper.includes('OVERLOADED')) {
+    return new Error(
+      'Сервер временно перегружен. Мы выполнили несколько повторных попыток — подождите немного и попробуйте снова.'
     );
   }
   if (upper.includes('FAILED TO FETCH') || upper.includes('NETWORKERROR')) {
@@ -224,7 +280,9 @@ async function callGeminiOnce(params: {
  * - For search-enabled calls on Gemini: tries googleSearch first; if it fails for ANY reason
  *   (429 quota, search unavailable, etc.), silently falls back to a standard prompt with deep
  *   analysis tailored to the user's selected websites — never surfacing a search quota error!
- * - Automatically falls back from gemini-2.5-flash to gemini-3.5-flash-lite on 404 or 429.
+ * - Auto-Retries up to 3 times with a 2-second delay on 503 High Demand / transient network errors,
+ *   switching to fallback models (gemini-2.5-flash-lite -> gemini-3.5-flash-lite) when needed,
+ *   and emitting a friendly status message via onStatus.
  */
 async function runCompletion(params: {
   config?: AIConfig;
@@ -234,6 +292,8 @@ async function runCompletion(params: {
   fallbackPrompt?: string;
   expectJson?: boolean;
   maxTokens?: number;
+  onStatus?: AIStatusCallback;
+  signal?: AbortSignal;
 }): Promise<TextCompletionResult> {
   const cfg = params.config ?? currentConfig;
   if (!cfg.apiKey.trim()) {
@@ -244,19 +304,14 @@ async function runCompletion(params: {
 
   try {
     if (cfg.provider === 'gemini') {
-      const requestedModel = cfg.model || 'gemini-2.5-flash';
-      const models =
-        requestedModel === 'gemini-2.5-flash'
-          ? ['gemini-2.5-flash', 'gemini-3.5-flash-lite']
-          : [requestedModel, 'gemini-3.5-flash-lite'].filter(
-              (m, i, arr) => arr.indexOf(m) === i
-            );
+      const models = buildGeminiModelChain(cfg.model || 'gemini-2.5-flash');
 
-      // Step 1: If search requested, try with googleSearch first
+      // Step 1: If search requested, try with googleSearch once per model
       if (params.useSearch) {
         for (const model of models) {
+          if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
           try {
-            return await callGeminiOnce({
+            const res = await callGeminiOnce({
               apiKey: cfg.apiKey,
               model,
               systemInstruction: sysPrompt,
@@ -264,53 +319,98 @@ async function runCompletion(params: {
               useSearch: true,
               expectJson: false,
             });
-          } catch {
-            // Silently swallow search errors (including 429 quota exceeded) and continue to fallback
+            params.onStatus?.(null);
+            return res;
+          } catch (err) {
+            if (isAbortedError(err)) throw err;
+            // Silently swallow search errors (incl. 429 quota exceeded / 503) and continue to fallback
           }
         }
       }
 
-      // Step 2: Regular generation (with model fallback on 404/429)
+      // Step 2: Regular generation with Auto-Retry (up to 3 retries, 2s pause) + model fallback
       const regularPrompt = params.useSearch
         ? params.fallbackPrompt || params.prompt
         : params.prompt;
+      let modelIdx = 0;
       let lastErr: unknown;
-      for (let i = 0; i < models.length; i++) {
+
+      for (let attempt = 0; attempt <= MAX_AUTO_RETRIES; attempt++) {
+        if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const activeModel = models[Math.min(modelIdx, models.length - 1)];
         try {
-          return await callGeminiOnce({
+          const res = await callGeminiOnce({
             apiKey: cfg.apiKey,
-            model: models[i],
+            model: activeModel,
             systemInstruction: sysPrompt,
             contents: regularPrompt,
             useSearch: false,
             expectJson: params.expectJson,
           });
+          params.onStatus?.(null);
+          return res;
         } catch (err) {
+          if (isAbortedError(err)) throw err;
           lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          const canRetryModel = /404|not_found|no longer available|429|RESOURCE_EXHAUSTED/i.test(msg);
-          if (!canRetryModel || i === models.length - 1) {
-            throw err;
+
+          const missingModel = isModelUnavailableError(err);
+          const transient = isTransientServerError(err);
+
+          if (missingModel && modelIdx < models.length - 1) {
+            modelIdx += 1;
+            params.onStatus?.(RETRY_STATUS_TEXT);
+            continue;
           }
+
+          if (transient && attempt < MAX_AUTO_RETRIES) {
+            if (modelIdx < models.length - 1) {
+              modelIdx += 1;
+            }
+            params.onStatus?.(RETRY_STATUS_TEXT);
+            await sleepWithAbort(RETRY_DELAY_MS, params.signal);
+            continue;
+          }
+
+          throw err;
         }
       }
       throw lastErr;
     }
 
-    // OpenRouter / Groq / OpenAI direct call
-    return await callOpenAICompatible({
-      config: cfg,
-      systemInstruction: sysPrompt,
-      messages: [
-        {
-          role: 'user',
-          content: params.useSearch ? params.fallbackPrompt || params.prompt : params.prompt,
-        },
-      ],
-      expectJson: params.expectJson,
-      maxTokens: params.maxTokens,
-    });
+    // OpenRouter / Groq / OpenAI direct call with Auto-Retry on 503 / network blips
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= MAX_AUTO_RETRIES; attempt++) {
+      if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      try {
+        const res = await callOpenAICompatible({
+          config: cfg,
+          systemInstruction: sysPrompt,
+          messages: [
+            {
+              role: 'user',
+              content: params.useSearch ? params.fallbackPrompt || params.prompt : params.prompt,
+            },
+          ],
+          expectJson: params.expectJson,
+          maxTokens: params.maxTokens,
+        });
+        params.onStatus?.(null);
+        return res;
+      } catch (err) {
+        if (isAbortedError(err)) throw err;
+        lastErr = err;
+        if (isTransientServerError(err) && attempt < MAX_AUTO_RETRIES) {
+          params.onStatus?.(RETRY_STATUS_TEXT);
+          await sleepWithAbort(RETRY_DELAY_MS, params.signal);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   } catch (err) {
+    params.onStatus?.(null);
+    if (isAbortedError(err)) throw err;
     throw formatError(err);
   }
 }
@@ -353,6 +453,7 @@ export async function scoutChannelDirect(params: {
   niche: string;
   language: string;
   sources: string[];
+  onStatus?: AIStatusCallback;
 }): Promise<ScoutChannelResult> {
   const activeSources = params.sources.length > 0 ? params.sources : ['youtube.com', 'instagram.com'];
   const siteOperators = activeSources.map((d) => `site:${d}`).join(' OR ');
@@ -399,6 +500,7 @@ export async function scoutChannelDirect(params: {
     fallbackPrompt,
     useSearch: true,
     expectJson: true,
+    onStatus: params.onStatus,
   });
 
   const parsed = extractJsonObject<{
@@ -457,6 +559,7 @@ export async function findIdeasDirect(params: {
   language: string;
   sources: string[];
   channelName: string;
+  onStatus?: AIStatusCallback;
 }): Promise<{ ideas: TrendIdea[]; citations: CitationSource[] }> {
   const activeSources = params.sources.length > 0 ? params.sources : ['youtube.com', 'instagram.com'];
   const siteOperators = activeSources.map((d) => `site:${d}`).join(' OR ');
@@ -490,6 +593,7 @@ export async function findIdeasDirect(params: {
     fallbackPrompt,
     useSearch: true,
     expectJson: true,
+    onStatus: params.onStatus,
   });
 
   const parsed = extractJsonObject<{
@@ -529,6 +633,7 @@ export async function generateSeriesDirect(params: {
   language: string;
   visualStyle: string;
   handle: string;
+  onStatus?: AIStatusCallback;
 }): Promise<SeriesResult> {
   const prompt = `Создай полный продакшн-пакет одной серии для коротких вертикальных видео (Shorts / Reels).
 Канал: ${params.handle || 'Авторский канал'}
@@ -574,6 +679,7 @@ export async function generateSeriesDirect(params: {
     prompt,
     useSearch: false,
     expectJson: true,
+    onStatus: params.onStatus,
   });
 
   const parsed = extractJsonObject<{
@@ -641,6 +747,8 @@ export async function sendChatMessageDirect(params: {
   language?: string;
   sources?: string[];
   history: ChatMessage[];
+  onStatus?: AIStatusCallback;
+  signal?: AbortSignal;
 }): Promise<string> {
   const cfg = currentConfig;
   if (!cfg.apiKey.trim()) {
@@ -667,7 +775,8 @@ ${channelBlock}
 - Используй нумерованные или маркированные списки.
 Пиши живо, без воды и канцелярита, на языке: ${params.language || 'Русский'}.`;
 
-  const recentHistory = params.history.slice(-16);
+  // Strictly pass the last 10 messages of the current conversation for focused context
+  const recentHistory = params.history.slice(-10);
 
   try {
     if (cfg.provider === 'gemini') {
@@ -675,47 +784,82 @@ ${channelBlock}
         role: m.role === 'assistant' ? ('model' as const) : ('user' as const),
         parts: [{ text: m.content }],
       }));
-      const requestedModel = cfg.model || 'gemini-2.5-flash';
-      const models =
-        requestedModel === 'gemini-2.5-flash'
-          ? ['gemini-2.5-flash', 'gemini-3.5-flash-lite']
-          : [requestedModel, 'gemini-3.5-flash-lite'].filter(
-              (m, i, arr) => arr.indexOf(m) === i
-            );
+      const models = buildGeminiModelChain(cfg.model || 'gemini-2.5-flash');
 
+      let modelIdx = 0;
       let lastErr: unknown;
-      for (let i = 0; i < models.length; i++) {
+      for (let attempt = 0; attempt <= MAX_AUTO_RETRIES; attempt++) {
+        if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const activeModel = models[Math.min(modelIdx, models.length - 1)];
         try {
           const res = await callGeminiOnce({
             apiKey: cfg.apiKey,
-            model: models[i],
+            model: activeModel,
             systemInstruction,
             contents,
             useSearch: false,
             expectJson: false,
           });
+          params.onStatus?.(null);
           return res.text.trim();
         } catch (err) {
+          if (isAbortedError(err)) throw err;
           lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          const canFallback = /404|not_found|no longer available|429|RESOURCE_EXHAUSTED/i.test(msg);
-          if (!canFallback || i === models.length - 1) throw err;
+
+          const missingModel = isModelUnavailableError(err);
+          const transient = isTransientServerError(err);
+
+          if (missingModel && modelIdx < models.length - 1) {
+            modelIdx += 1;
+            params.onStatus?.(RETRY_STATUS_TEXT);
+            continue;
+          }
+
+          if (transient && attempt < MAX_AUTO_RETRIES) {
+            if (modelIdx < models.length - 1) {
+              modelIdx += 1;
+            }
+            params.onStatus?.(RETRY_STATUS_TEXT);
+            await sleepWithAbort(RETRY_DELAY_MS, params.signal);
+            continue;
+          }
+
+          throw err;
         }
       }
       throw lastErr;
     }
 
-    const res = await callOpenAICompatible({
-      config: cfg,
-      systemInstruction,
-      messages: recentHistory.map((m) => ({
-        role: m.role,
-        content: m.content,
-      })),
-      expectJson: false,
-    });
-    return res.text.trim();
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= MAX_AUTO_RETRIES; attempt++) {
+      if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      try {
+        const res = await callOpenAICompatible({
+          config: cfg,
+          systemInstruction,
+          messages: recentHistory.map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+          expectJson: false,
+        });
+        params.onStatus?.(null);
+        return res.text.trim();
+      } catch (err) {
+        if (isAbortedError(err)) throw err;
+        lastErr = err;
+        if (isTransientServerError(err) && attempt < MAX_AUTO_RETRIES) {
+          params.onStatus?.(RETRY_STATUS_TEXT);
+          await sleepWithAbort(RETRY_DELAY_MS, params.signal);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   } catch (err) {
+    params.onStatus?.(null);
+    if (isAbortedError(err)) throw err;
     throw formatError(err);
   }
 }

@@ -206,6 +206,8 @@ export const STORAGE_KEYS = {
   seriesByChannel: 'vira_series_v2',
   coversByChannel: 'vira_covers_v2',
   chatByChannel: 'vira_chat_v2',
+  chatThreads: 'vira_chat_threads_v2',
+  activeChatId: 'vira_active_chat_v2',
   aiConfig: 'vira_ai_config_v2',
   geminiApiKeyLegacy: 'vira_gemini_api_key_v1',
   syncQueue: 'vira_sync_queue_v2',

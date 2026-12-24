@@ -32,6 +32,7 @@ export function ConveyorTab({
 }: ConveyorTabProps) {
   const [duration, setDuration] = useState<DurationOption>(channel.defaultDuration);
   const [loading, setLoading] = useState(false);
+  const [retryStatus, setRetryStatus] = useState<string | null>(null);
   const [error, setError] = useState('');
 
   // Sync default duration when switching channels
@@ -46,6 +47,7 @@ export function ConveyorTab({
       return;
     }
     setError('');
+    setRetryStatus(null);
     setLoading(true);
     try {
       const result = await generateSeriesDirect({
@@ -55,12 +57,14 @@ export function ConveyorTab({
         language: channel.language,
         visualStyle: channel.visualStyle,
         handle: channel.handle,
+        onStatus: setRetryStatus,
       });
       onSeriesGenerated(result);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось сгенерировать серию.');
     } finally {
       setLoading(false);
+      setRetryStatus(null);
     }
   };
 
@@ -166,7 +170,7 @@ export function ConveyorTab({
           {loading ? (
             <>
               <Loader2 className="w-5 h-5 animate-spin" />
-              <span>Собираем сценарий и промпты…</span>
+              <span>{retryStatus || 'Собираем сценарий и промпты…'}</span>
             </>
           ) : (
             <>

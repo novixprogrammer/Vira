@@ -5,6 +5,7 @@ import {
   AIConfig,
   Channel,
   ChatMessage,
+  ChatThread,
   CitationSource,
   CoverState,
   SeriesResult,
@@ -24,17 +25,21 @@ import {
   auth,
   consumeRedirectSignIn,
   deleteUserChannel,
+  deleteUserChat,
   flushSyncQueue,
   getPendingSyncCount,
   loadUserAIConfig,
   loadUserChannels,
+  loadUserChats,
   loadUserProfile,
   onAuthStateChanged,
   saveUserAIConfig,
   saveUserChannel,
+  saveUserChat,
   saveUserProfile,
   signOutGoogle,
   subscribeUserChannels,
+  subscribeUserChats,
 } from './services/firebase';
 import { setActiveAIConfig } from './services/ai';
 import { ViraLogo } from './components/ViraLogo';
@@ -88,6 +93,55 @@ function loadInitialLocalAIConfig(): AIConfig {
   return { ...EMPTY_AI_CONFIG };
 }
 
+function generateChatTitle(rawText: string): string {
+  const clean = rawText.replace(/\s+/g, ' ').trim();
+  if (!clean) return 'Новый диалог';
+  if (clean.length <= 48) return clean;
+  return `${clean.slice(0, 47).trimEnd()}…`;
+}
+
+function loadInitialChatThreads(): ChatThread[] {
+  const saved = loadFromStorage<ChatThread[]>(STORAGE_KEYS.chatThreads, []);
+  if (Array.isArray(saved) && saved.length > 0) {
+    return [...saved]
+      .filter((t) => t && t.id && Array.isArray(t.messages))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+  // One-time migration from legacy per-channel chat storage
+  const legacy = loadFromStorage<ChatCache>(STORAGE_KEYS.chatByChannel, {});
+  const migrated: ChatThread[] = [];
+  for (const [key, msgs] of Object.entries(legacy)) {
+    if (!Array.isArray(msgs) || msgs.length === 0) continue;
+    const firstUser = msgs.find((m) => m.role === 'user');
+    const createdAt = msgs[0]?.timestamp || Date.now();
+    const updatedAt = msgs[msgs.length - 1]?.timestamp || createdAt;
+    migrated.push({
+      id: `chat-migrated-${key}`,
+      title: generateChatTitle(firstUser?.content || 'Предыдущий диалог'),
+      channelId: key === '__global__' ? null : key,
+      messages: msgs,
+      createdAt,
+      updatedAt,
+    });
+  }
+  migrated.sort((a, b) => b.updatedAt - a.updatedAt);
+  return migrated;
+}
+
+function mergeChatThreads(local: ChatThread[], remote: ChatThread[]): ChatThread[] {
+  const map = new Map<string, ChatThread>();
+  for (const item of remote) {
+    map.set(item.id, item);
+  }
+  for (const item of local) {
+    const existing = map.get(item.id);
+    if (!existing || (item.updatedAt || 0) >= (existing.updatedAt || 0)) {
+      map.set(item.id, item);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
 export default function App() {
   // User auth & profile state
   const [authReady, setAuthReady] = useState(false);
@@ -120,9 +174,13 @@ export default function App() {
   const [coversByChannel, setCoversByChannel] = useState<CoverCache>(() =>
     loadFromStorage<CoverCache>(STORAGE_KEYS.coversByChannel, {})
   );
-  const [chatByChannel, setChatByChannel] = useState<ChatCache>(() =>
-    loadFromStorage<ChatCache>(STORAGE_KEYS.chatByChannel, {})
-  );
+  const [chatThreads, setChatThreads] = useState<ChatThread[]>(() => loadInitialChatThreads());
+  const [activeChatId, setActiveChatId] = useState<string | null>(() => {
+    const savedId = loadFromStorage<string | null>(STORAGE_KEYS.activeChatId, null);
+    if (savedId) return savedId;
+    const initialThreads = loadInitialChatThreads();
+    return initialThreads[0]?.id ?? null;
+  });
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('scout');
   const [topicByChannel, setTopicByChannel] = useState<Record<string, string>>({});
@@ -138,6 +196,11 @@ export default function App() {
   useEffect(() => {
     userProfileRef.current = userProfile;
   }, [userProfile]);
+
+  const chatThreadsRef = useRef<ChatThread[]>(chatThreads);
+  useEffect(() => {
+    chatThreadsRef.current = chatThreads;
+  }, [chatThreads]);
 
   const refreshSyncBadge = () => setPendingSyncCount(getPendingSyncCount());
 
@@ -203,9 +266,10 @@ export default function App() {
         saveToStorage(STORAGE_KEYS.userProfile, resolvedProfile);
 
         await flushSyncQueue().catch(() => undefined);
-        const [remoteConfig, remoteChannels] = await Promise.all([
+        const [remoteConfig, remoteChannels, remoteChats] = await Promise.all([
           loadUserAIConfig(fbUser.uid),
           loadUserChannels(fbUser.uid),
+          loadUserChats(fbUser.uid),
         ]);
 
         if (!active) return;
@@ -228,6 +292,17 @@ export default function App() {
           }
         }
 
+        if (remoteChats !== null) {
+          setChatThreads((local) => {
+            const merged =
+              getPendingSyncCount() > 0 ? mergeChatThreads(local, remoteChats) : remoteChats;
+            setActiveChatId((curr) =>
+              curr && merged.some((t) => t.id === curr) ? curr : merged[0]?.id ?? null
+            );
+            return merged;
+          });
+        }
+
         refreshSyncBadge();
         setSettingsLoading(false);
         setAuthReady(true);
@@ -241,10 +316,11 @@ export default function App() {
         // Background cloud refresh + queue flush
         flushSyncQueue()
           .then(async () => {
-            const [remoteProf, remoteConfig, remoteChannels] = await Promise.all([
+            const [remoteProf, remoteConfig, remoteChannels, remoteChats] = await Promise.all([
               loadUserProfile(currentLocal.uid),
               loadUserAIConfig(currentLocal.uid),
               loadUserChannels(currentLocal.uid),
+              loadUserChats(currentLocal.uid),
             ]);
             if (!active) return;
             if (remoteProf) {
@@ -263,6 +339,16 @@ export default function App() {
                   ? curr
                   : remoteChannels[0]?.id ?? null
               );
+            }
+            if (remoteChats !== null) {
+              setChatThreads((local) => {
+                const merged =
+                  getPendingSyncCount() > 0 ? mergeChatThreads(local, remoteChats) : remoteChats;
+                setActiveChatId((curr) =>
+                  curr && merged.some((t) => t.id === curr) ? curr : merged[0]?.id ?? null
+                );
+                return merged;
+              });
             }
             refreshSyncBadge();
           })
@@ -300,6 +386,31 @@ export default function App() {
               : remoteChannels[0]?.id ?? null
           );
         }
+      },
+      () => {
+        // Silent offline fallback — local state stays active
+      }
+    );
+
+    return () => unsub();
+  }, [userProfile?.uid]);
+
+  // Real-time Firestore chats subscription (users/{uid}/chats)
+  useEffect(() => {
+    if (!userProfile?.uid) return;
+
+    const unsub = subscribeUserChats(
+      userProfile.uid,
+      (remoteChats) => {
+        setChatThreads((local) => {
+          const next =
+            getPendingSyncCount() > 0 ? mergeChatThreads(local, remoteChats) : remoteChats;
+          setActiveChatId((curr) => {
+            if (curr === null) return null; // keep fresh empty chat open if user clicked "+ Новый чат"
+            return next.some((t) => t.id === curr) ? curr : next[0]?.id ?? null;
+          });
+          return next;
+        });
       },
       () => {
         // Silent offline fallback — local state stays active
@@ -356,8 +467,12 @@ export default function App() {
   }, [coversByChannel]);
 
   useEffect(() => {
-    saveToStorage(STORAGE_KEYS.chatByChannel, chatByChannel);
-  }, [chatByChannel]);
+    saveToStorage(STORAGE_KEYS.chatThreads, chatThreads);
+  }, [chatThreads]);
+
+  useEffect(() => {
+    saveToStorage(STORAGE_KEYS.activeChatId, activeChatId);
+  }, [activeChatId]);
 
   useEffect(() => {
     applyBrandAccent(activeChannel?.brandColor || '#FFD600');
@@ -369,7 +484,8 @@ export default function App() {
     setIdeasByChannel({});
     setSeriesByChannel({});
     setCoversByChannel({});
-    setChatByChannel({});
+    setChatThreads([]);
+    setActiveChatId(null);
     setTopicByChannel({});
     setAiConfig({ ...EMPTY_AI_CONFIG });
     setActiveAIConfig({ ...EMPTY_AI_CONFIG });
@@ -379,6 +495,8 @@ export default function App() {
     removeFromStorage(STORAGE_KEYS.seriesByChannel);
     removeFromStorage(STORAGE_KEYS.coversByChannel);
     removeFromStorage(STORAGE_KEYS.chatByChannel);
+    removeFromStorage(STORAGE_KEYS.chatThreads);
+    removeFromStorage(STORAGE_KEYS.activeChatId);
     removeFromStorage(STORAGE_KEYS.aiConfig);
     removeFromStorage(STORAGE_KEYS.geminiApiKeyLegacy);
   };
@@ -398,9 +516,10 @@ export default function App() {
 
     setSettingsLoading(true);
     try {
-      const [remoteConfig, remoteChannels] = await Promise.all([
+      const [remoteConfig, remoteChannels, remoteChats] = await Promise.all([
         loadUserAIConfig(profile.uid),
         loadUserChannels(profile.uid),
+        loadUserChats(profile.uid),
       ]);
       if (remoteConfig?.apiKey) {
         setAiConfig(remoteConfig);
@@ -410,6 +529,10 @@ export default function App() {
       if (remoteChannels !== null) {
         setChannels(remoteChannels);
         setActiveChannelId(remoteChannels[0]?.id ?? null);
+      }
+      if (remoteChats !== null) {
+        setChatThreads(remoteChats);
+        setActiveChatId(remoteChats[0]?.id ?? null);
       }
     } finally {
       refreshSyncBadge();
@@ -559,6 +682,65 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const handleChatMessagesChange = (msgs: ChatMessage[], targetChatId: string | null) => {
+    if (msgs.length === 0) return;
+    const now = Date.now();
+    const id = targetChatId || activeChatId || `chat-${now}`;
+    const prev = chatThreadsRef.current;
+    const existing = prev.find((t) => t.id === id);
+    const firstUser = msgs.find((m) => m.role === 'user');
+
+    const savedThread: ChatThread = existing
+      ? {
+          ...existing,
+          title: existing.title || generateChatTitle(firstUser?.content || 'Диалог'),
+          messages: msgs,
+          updatedAt: now,
+        }
+      : {
+          id,
+          title: generateChatTitle(firstUser?.content || 'Новый диалог'),
+          channelId: activeChannel?.id ?? null,
+          messages: msgs,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+    const nextThreads = [savedThread, ...prev.filter((t) => t.id !== id)];
+    chatThreadsRef.current = nextThreads;
+    setChatThreads(nextThreads);
+    setActiveChatId(id);
+
+    if (userProfile) {
+      saveUserChat(userProfile.uid, savedThread)
+        .then(() => refreshSyncBadge())
+        .catch(() => refreshSyncBadge());
+    }
+  };
+
+  const handleNewChat = () => {
+    setActiveChatId(null);
+  };
+
+  const handleSelectChat = (chatId: string) => {
+    setActiveChatId(chatId);
+  };
+
+  const handleDeleteChat = (chatId: string) => {
+    setChatThreads((prev) => {
+      const next = prev.filter((t) => t.id !== chatId);
+      if (activeChatId === chatId) {
+        setActiveChatId(next[0]?.id ?? null);
+      }
+      return next;
+    });
+    if (userProfile) {
+      deleteUserChat(userProfile.uid, chatId)
+        .then(() => refreshSyncBadge())
+        .catch(() => refreshSyncBadge());
+    }
+  };
+
   // Gate 1: Initializing
   if (!authReady || (userProfile && settingsLoading)) {
     return (
@@ -611,7 +793,6 @@ export default function App() {
     );
   }
 
-  const chatKey = activeChannel?.id ?? '__global__';
   const activeIdeasData = activeChannel
     ? ideasByChannel[activeChannel.id] ?? { ideas: [], citations: [] }
     : { ideas: [], citations: [] };
@@ -620,7 +801,10 @@ export default function App() {
     ? coversByChannel[activeChannel.id] ?? DEFAULT_COVER_STATE
     : DEFAULT_COVER_STATE;
   const activeTopic = activeChannel ? topicByChannel[activeChannel.id] ?? '' : '';
-  const activeChatMessages = chatByChannel[chatKey] ?? [];
+  const activeChatThread = activeChatId
+    ? chatThreads.find((t) => t.id === activeChatId) ?? null
+    : null;
+  const activeChatMessages = activeChatThread?.messages ?? [];
 
   return (
     <div className="min-h-screen bg-[#0B0F19] text-[#F1F5F9] flex flex-col">
@@ -652,10 +836,14 @@ export default function App() {
         {activeTab === 'chat' && (
           <ChatTab
             channel={activeChannel}
+            channels={channels}
+            chats={chatThreads}
+            activeChatId={activeChatThread?.id ?? null}
             messages={activeChatMessages}
-            onMessagesChange={(msgs) =>
-              setChatByChannel((prev) => ({ ...prev, [chatKey]: msgs }))
-            }
+            onSelectChat={handleSelectChat}
+            onNewChat={handleNewChat}
+            onDeleteChat={handleDeleteChat}
+            onMessagesChange={handleChatMessagesChange}
           />
         )}
 

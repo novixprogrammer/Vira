@@ -31,6 +31,15 @@ export interface ChatMessage {
   timestamp: number;
 }
 
+export interface ChatThread {
+  id: string;
+  title: string;
+  channelId: string | null;
+  messages: ChatMessage[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface Channel {
   id: string;
   name: string;
@@ -125,4 +134,6 @@ export type SyncOperation =
   | { kind: 'profile'; uid: string; data: UserProfile; ts: number }
   | { kind: 'aiConfig'; uid: string; data: AIConfig; ts: number }
   | { kind: 'channelUpsert'; uid: string; data: Channel; ts: number }
-  | { kind: 'channelDelete'; uid: string; channelId: string; ts: number };
+  | { kind: 'channelDelete'; uid: string; channelId: string; ts: number }
+  | { kind: 'chatUpsert'; uid: string; data: ChatThread; ts: number }
+  | { kind: 'chatDelete'; uid: string; chatId: string; ts: number };

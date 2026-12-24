@@ -27,6 +27,7 @@ import {
   AIConfig,
   AIProviderId,
   Channel,
+  ChatThread,
   SyncOperation,
   UserProfile,
 } from '../types';
@@ -137,6 +138,14 @@ function enqueueSync(op: SyncOperation): void {
       const bId = item.kind === 'channelUpsert' ? item.data.id : item.channelId;
       return aId !== bId;
     }
+    if (
+      (op.kind === 'chatUpsert' || op.kind === 'chatDelete') &&
+      (item.kind === 'chatUpsert' || item.kind === 'chatDelete')
+    ) {
+      const aId = op.kind === 'chatUpsert' ? op.data.id : op.chatId;
+      const bId = item.kind === 'chatUpsert' ? item.data.id : item.chatId;
+      return aId !== bId;
+    }
     return true;
   });
   filtered.push(op);
@@ -175,6 +184,14 @@ async function applySyncOp(op: SyncOperation): Promise<void> {
   }
   if (op.kind === 'channelDelete') {
     await deleteDoc(doc(db, 'users', op.uid, 'channels', op.channelId));
+    return;
+  }
+  if (op.kind === 'chatUpsert') {
+    await setDoc(doc(db, 'users', op.uid, 'chats', op.data.id), stripUndefined(op.data));
+    return;
+  }
+  if (op.kind === 'chatDelete') {
+    await deleteDoc(doc(db, 'users', op.uid, 'chats', op.chatId));
   }
 }
 
@@ -364,6 +381,75 @@ export function subscribeUserChannels(
     },
     (err) => {
       console.warn('[Firestore subscribeUserChannels]', err);
+      onError?.(err);
+    }
+  );
+}
+
+// ---------- Chats (Firestore: users/{uid}/chats/{chatId}) ----------
+
+export async function loadUserChats(uid: string): Promise<ChatThread[] | null> {
+  try {
+    const snap = await getDocs(collection(db, 'users', uid, 'chats'));
+    const items: ChatThread[] = [];
+    snap.forEach((docSnap) => {
+      const data = docSnap.data() as ChatThread;
+      if (data && data.id && Array.isArray(data.messages)) items.push(data);
+    });
+    items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return items;
+  } catch (err) {
+    console.warn('[Firestore loadUserChats]', err);
+    return null;
+  }
+}
+
+export async function saveUserChat(uid: string, chat: ChatThread): Promise<boolean> {
+  // Keep messages trimmed reasonably so a single doc stays comfortably under 1 MB
+  const trimmed: ChatThread = {
+    ...chat,
+    messages: chat.messages.slice(-120),
+  };
+  const clean = stripUndefined(trimmed);
+  try {
+    await setDoc(doc(db, 'users', uid, 'chats', chat.id), clean);
+    return true;
+  } catch (err) {
+    console.warn('[Firestore saveUserChat queued offline]', err);
+    enqueueSync({ kind: 'chatUpsert', uid, data: clean, ts: Date.now() });
+    return false;
+  }
+}
+
+export async function deleteUserChat(uid: string, chatId: string): Promise<boolean> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'chats', chatId));
+    return true;
+  } catch (err) {
+    console.warn('[Firestore deleteUserChat queued offline]', err);
+    enqueueSync({ kind: 'chatDelete', uid, chatId, ts: Date.now() });
+    return false;
+  }
+}
+
+export function subscribeUserChats(
+  uid: string,
+  onChange: (chats: ChatThread[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'users', uid, 'chats'),
+    (snap) => {
+      const items: ChatThread[] = [];
+      snap.forEach((docSnap) => {
+        const data = docSnap.data() as ChatThread;
+        if (data && data.id && Array.isArray(data.messages)) items.push(data);
+      });
+      items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      onChange(items);
+    },
+    (err) => {
+      console.warn('[Firestore subscribeUserChats]', err);
       onError?.(err);
     }
   );

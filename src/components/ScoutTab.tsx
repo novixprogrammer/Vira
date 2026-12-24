@@ -33,12 +33,14 @@ export function ScoutTab({
   onTakeIdea,
 }: ScoutTabProps) {
   const [loading, setLoading] = useState(false);
+  const [retryStatus, setRetryStatus] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [showAddSite, setShowAddSite] = useState(false);
   const [newSiteInput, setNewSiteInput] = useState('');
 
   const handleFindIdeas = async () => {
     setError('');
+    setRetryStatus(null);
     if (channel.sources.length === 0) {
       setError('Добавьте хотя бы один сайт-источник выше.');
       return;
@@ -50,12 +52,14 @@ export function ScoutTab({
         language: channel.language,
         sources: channel.sources,
         channelName: channel.name,
+        onStatus: setRetryStatus,
       });
       onIdeasLoaded(result.ideas, result.citations);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось найти идеи.');
     } finally {
       setLoading(false);
+      setRetryStatus(null);
     }
   };
 
@@ -176,7 +180,7 @@ export function ScoutTab({
           {loading ? (
             <>
               <Loader2 className="w-5 h-5 animate-spin" />
-              <span>Ищем свежие тренды…</span>
+              <span>{retryStatus || 'Ищем свежие тренды…'}</span>
             </>
           ) : ideas.length > 0 ? (
             <>
