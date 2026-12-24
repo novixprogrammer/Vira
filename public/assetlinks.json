@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "app.vercel.vira_phi.twa",
+        "sha256_cert_fingerprints": ["C6:29:76:23:D9:BA:6F:AD:79:89:C0:5F:8D:0D:DC:0D:19:FC:59:2C:F5:39:C5:0A:C8:50:DA:73:A5:81:7E:EA"]
+      }
+    }]
